@@ -8,14 +8,16 @@ import { MongoClient } from 'mongodb';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(here, '.env') });
-const { PORT = 5000, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GEMINI_API_KEY, APP_PASSWORD, MONGODB_URI } = process.env;
+const { PORT = 5000, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, APP_PASSWORD, MONGODB_URI } = process.env;
 const CLIENT_URL = process.env.CLIENT_URL || '';
 const REDIRECT = process.env.GOOGLE_REDIRECT_URI || `http://localhost:${PORT}/auth/google/callback`;
+const sleep = (ms) => new Promise((s) => setTimeout(s, ms));
 
 /* ---------- MongoDB (data survives redeploys) ---------- */
 if (!MONGODB_URI) { console.error('MONGODB_URI is missing. Add it to backend/.env or your host environment variables.'); process.exit(1); }
 const mongo = new MongoClient(MONGODB_URI);
 await mongo.connect();
+// DB name stays "mailpilot" even though the app is now MailForU, so existing data is kept.
 const M = mongo.db(process.env.MONGODB_DB || 'mailpilot');
 const strip = ({ _id, ...r }) => r;
 const db = { accounts: [], emails: {}, styles: {} };
@@ -82,48 +84,121 @@ const parse = (m, account) => ({
   id: account + ':' + m.id, account, threadId: m.threadId, from: hdr(m, 'from'), subject: hdr(m, 'subject') || '(no subject)',
   messageId: hdr(m, 'message-id'), date: +m.internalDate, snippet: m.snippet || '', body: bodyOf(m.payload).slice(0, 6000),
 });
-async function fetchNew(acc, n = 30) {
-  const l = await gmail(acc, `messages?maxResults=${n}&labelIds=INBOX`);
+const dayAfter = (d) => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + 1); return x.toISOString().slice(0, 10); };
+async function fetchNew(acc, { from, to } = {}) {
+  // Default: latest 30 inbox emails. With a date range: up to 100 emails in that range.
+  let q = 'in:inbox';
+  if (from) q += ` after:${from.replaceAll('-', '/')}`;
+  if (to) q += ` before:${dayAfter(to).replaceAll('-', '/')}`; // Gmail "before" is exclusive, so add a day to include the end date
+  const max = from || to ? 100 : 30;
+  const l = await gmail(acc, `messages?maxResults=${max}&q=${encodeURIComponent(q)}`);
   const ids = (l.messages || []).map((m) => m.id).filter((id) => !db.emails[acc.email + ':' + id]);
-  return Promise.all(ids.map((id) => gmail(acc, `messages/${id}?format=full`).then((m) => parse(m, acc.email))));
+  const out = [];
+  for (let i = 0; i < ids.length; i += 10) { // chunked so Gmail quota is not hit by 100 parallel calls
+    out.push(...await Promise.all(ids.slice(i, i + 10).map((id) => gmail(acc, `messages/${id}?format=full`).then((m) => parse(m, acc.email)))));
+  }
+  return out;
 }
 
-/* ---------- Gemini ---------- */
+/* ---------- Gemini (multi-key rotation, so rate limits do not stop the app) ---------- */
+// Set GEMINI_API_KEYS to a comma-separated list of keys (ideally from different
+// Google Cloud projects, since free quota is per project). GEMINI_API_KEY also works.
+const GEMINI_KEYS = [...new Set([...(process.env.GEMINI_API_KEYS || '').split(','), process.env.GEMINI_API_KEY]
+  .map((s) => (s || '').trim()).filter(Boolean))];
+if (!GEMINI_KEYS.length) console.error('Warning: no Gemini API key set (GEMINI_API_KEYS or GEMINI_API_KEY). AI features will fail.');
+console.log(`Gemini keys loaded: ${GEMINI_KEYS.length}`);
 const GBASE = 'https://generativelanguage.googleapis.com/v1beta/';
-let MODEL = process.env.GEMINI_MODEL;
-async function pickModel() {
-  const j = await (await fetch(GBASE + 'models?pageSize=200', { headers: { 'x-goog-api-key': GEMINI_API_KEY } })).json();
-  const ok = (j.models || [])
-    .filter((m) => m.supportedGenerationMethods?.includes('generateContent') && /flash/.test(m.name) && !/lite|image|tts|live|audio|thinking|exp|vision|robotics|computer/.test(m.name))
-    .map((m) => m.name.replace('models/', '')).sort().reverse();
-  if (!ok.length) throw new Error(j.error?.message || 'No Gemini flash model available for this key');
-  console.log('Using Gemini model:', ok[0]);
-  return ok[0];
+let MODEL = process.env.GEMINI_MODEL || '';
+let modelCandidates = null; // ordered fallbacks, built from the models list
+const coolUntil = new Map(); // key -> timestamp when it can be used again
+let keyCursor = 0;
+function nextKey() {
+  for (let i = 0; i < GEMINI_KEYS.length; i++) {
+    const k = GEMINI_KEYS[(keyCursor + i) % GEMINI_KEYS.length];
+    if ((coolUntil.get(k) || 0) <= Date.now()) { keyCursor = (keyCursor + i + 1) % GEMINI_KEYS.length; return k; }
+  }
+  return null;
 }
-async function gem(prompt, json = false, retry = true) {
-  if (!MODEL) MODEL = await pickModel();
-  const r = await fetch(`${GBASE}models/${MODEL}:generateContent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: json ? { responseMimeType: 'application/json', temperature: 0.2 } : { temperature: 0.7 } }),
-  });
-  const j = await r.json();
-  if (r.status === 404 && retry) { MODEL = await pickModel(); return gem(prompt, json, false); }
-  if (r.status === 429 && retry) { await new Promise((s) => setTimeout(s, 5000)); return gem(prompt, json, false); }
-  if (!r.ok) throw new Error(j.error?.message || 'Gemini error');
-  const t = (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim();
-  return json ? JSON.parse(t.replace(/^```json|```$/g, '').trim()) : t;
+async function pickModels(key) {
+  const j = await (await fetch(GBASE + 'models?pageSize=200', { headers: { 'x-goog-api-key': key } })).json();
+  const names = (j.models || [])
+    .filter((m) => m.supportedGenerationMethods?.includes('generateContent') && /flash/.test(m.name)
+      && !/image|tts|live|audio|thinking|exp|vision|robotics|computer|preview|omni|latest/.test(m.name))
+    .map((m) => m.name.replace('models/', ''));
+  if (!names.length) throw new Error(j.error?.message || 'No Gemini flash model available for this key');
+  // Tested 5 Dec 2026 on a new project: gemini-2.5-flash returns 404 ("no longer
+  // available to new users") and the newest flash can hang. 3.5-flash works well;
+  // 3.5-flash-lite is the fallback. Then remaining stable flash, newest first.
+  const ver = (n) => (n.match(/(\d+)\.(\d+)/) || [0, 0, 0]).slice(1).map(Number);
+  const byVerDesc = (a, b) => ver(b)[0] - ver(a)[0] || ver(b)[1] - ver(a)[1];
+  const preferred = ['gemini-3.5-flash', 'gemini-3.5-flash-lite'].filter((n) => names.includes(n));
+  const rest = names.filter((n) => !preferred.includes(n) && !/lite/.test(n)).sort(byVerDesc);
+  const lites = names.filter((n) => !preferred.includes(n) && /lite/.test(n)).sort(byVerDesc);
+  modelCandidates = [...preferred, ...rest, ...lites];
+  MODEL = modelCandidates[0];
+  console.log('Using Gemini model:', MODEL, '(fallbacks:', modelCandidates.slice(1, 4).join(', ') + ')');
+  return MODEL;
+}
+async function gem(prompt, json = false) {
+  if (!GEMINI_KEYS.length) throw new Error('No Gemini API key configured');
+  let lastErr = new Error('Gemini unavailable');
+  for (let round = 0; round < 6; round++) {
+    const key = nextKey();
+    if (!key) { // every key is cooling down; wait for the earliest one, then retry
+      const wait = Math.min(...GEMINI_KEYS.map((k) => coolUntil.get(k) || 0)) - Date.now();
+      await sleep(Math.max(1000, Math.min(wait + 500, 70000)));
+      continue;
+    }
+    try {
+      if (!MODEL) await pickModels(key);
+      const r = await fetch(`${GBASE}models/${MODEL}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        signal: AbortSignal.timeout(90000),
+        // thinkingBudget 0 makes analysis batches ~3x faster (tested); chat/drafts keep default.
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: json ? { responseMimeType: 'application/json', temperature: 0.2, thinkingConfig: { thinkingBudget: 0 } } : { temperature: 0.7 } }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 429) { // rate limited on this key: cool it down and rotate to the next key at once
+        coolUntil.set(key, Date.now() + 65000);
+        lastErr = new Error('Gemini rate limit (429), rotated key');
+        console.error(lastErr.message);
+        continue;
+      }
+      if (r.status === 400 && /API_KEY_INVALID|API key not valid/.test(j.error?.message || '')) {
+        coolUntil.set(key, Date.now() + 10 * 60 * 1000);
+        lastErr = new Error('A Gemini API key is invalid, rotated key');
+        console.error(lastErr.message);
+        continue;
+      }
+      if (r.status === 404) { // model not available to this project: drop it and use the next candidate
+        console.error(`Model ${MODEL} unavailable (404), falling back`);
+        modelCandidates = (modelCandidates || []).filter((n) => n !== MODEL);
+        MODEL = modelCandidates[0] || '';
+        if (MODEL) console.log('Using Gemini model:', MODEL);
+        continue;
+      }
+      if (!r.ok) throw new Error(j.error?.message || 'Gemini error ' + r.status);
+      const t = (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim();
+      return json ? JSON.parse(t.replace(/^```json|```$/g, '').trim()) : t;
+    } catch (e) {
+      lastErr = e;
+      if (round < 5) await sleep(1500 * (round + 1));
+    }
+  }
+  throw lastErr;
 }
 
 const CATS = ['Placements', 'Academics', 'Finance', 'Social', 'Promotions', 'Spam'];
 async function analyze(list) {
   for (let i = 0; i < list.length; i += 8) {
+    if (i) await sleep(1500); // pace batch calls so per-minute quota is not hit
     const batch = list.slice(i, i + 8);
     const prompt = `You analyse emails for an Indian college student. Today is ${new Date().toDateString()}.
 Return a JSON array with one object per email (same order) with keys:
 id, category (${CATS.join('|')}), priority (High|Medium|Low), needs_reply (boolean, a real person expects an answer), reason (max 14 words: why this priority, mention deadline or sender), company (string|null), role (string|null), eligibility (string|null), deadline (YYYY-MM-DD|null), link (most relevant URL|null), action (short imperative like "Fill the form", or null).
 Rules: jobs, internships, OAs, interviews = Placements; marketing = Promotions; scams or fake offers asking money = Spam; High only if a deadline is within 3 days or a professor/recruiter/person awaits a reply.
-Emails: ${JSON.stringify(batch.map((e) => ({ id: e.id, from: e.from, subject: e.subject, date: new Date(e.date).toDateString(), body: e.body.slice(0, 1200) })))}`;
+Emails: ${JSON.stringify(batch.map((e) => ({ id: e.id, from: e.from, subject: e.subject, date: new Date(e.date).toDateString(), body: e.body.slice(0, 1000) })))}`;
     let out = [];
     try { out = await gem(prompt, true); } catch (e) { console.error('analyze:', e.message); }
     if (!Array.isArray(out)) out = [];
@@ -162,14 +237,37 @@ const rawMail = (e, body) => {
   return Buffer.from(lines.join('\r\n')).toString('base64url');
 };
 
+/* ---------- sync (manual, date-range, and hourly auto) ---------- */
+let syncing = false;
+let lastSyncAt = null;
+async function syncAll({ from, to } = {}) {
+  if (syncing) return { added: 0, errors: ['Sync already running, try again in a few seconds'] };
+  syncing = true;
+  const errors = []; let added = 0;
+  try {
+    for (const acc of db.accounts) {
+      try { const fresh = await fetchNew(acc, { from, to }); await analyze(fresh); fresh.forEach((e) => (db.emails[e.id] = e)); await saveEmails(fresh); added += fresh.length; }
+      catch (e) { errors.push(acc.email + ': ' + e.message); }
+    }
+    const redo = Object.values(db.emails).filter((e) => !e.analyzed).slice(0, 24);
+    if (redo.length) { await analyze(redo); await saveEmails(redo); }
+    lastSyncAt = new Date().toISOString();
+    return { added, errors, lastSyncAt };
+  } finally { syncing = false; }
+}
+// Auto sync every hour, plus once shortly after boot (covers wake-from-sleep on free hosting).
+setInterval(() => { if (db.accounts.length) syncAll().then((r) => console.log('Auto sync:', JSON.stringify(r))).catch((e) => console.error('Auto sync:', e.message)); }, 60 * 60 * 1000);
+setTimeout(() => { if (db.accounts.length) syncAll().then((r) => console.log('Boot sync:', JSON.stringify(r))).catch((e) => console.error('Boot sync:', e.message)); }, 60 * 1000);
+
 /* ---------- app ---------- */
 const app = express();
 app.use(express.json({ limit: '1mb' }));
+app.get('/healthz', (req, res) => res.json({ ok: true, app: 'MailForU', accounts: db.accounts.length, emails: Object.keys(db.emails).length, geminiKeys: GEMINI_KEYS.length, lastSyncAt }));
 if (APP_PASSWORD) {
   app.use((req, res, next) => {
     const pw = Buffer.from((req.headers.authorization || '').split(' ')[1] || '', 'base64').toString().split(':').slice(1).join(':');
     if (pw === APP_PASSWORD) return next();
-    res.set('WWW-Authenticate', 'Basic realm="MailPilot"').status(401).send('Login required');
+    res.set('WWW-Authenticate', 'Basic realm="MailForU"').status(401).send('Login required');
   });
 }
 const W = (f) => (req, res) => f(req, res).catch((e) => { console.error(e.message); res.status(500).json({ error: e.message }); });
@@ -203,18 +301,18 @@ app.delete('/api/accounts/:email', W(async (req, res) => {
   await M.collection('emails').deleteMany({ account: em });
   res.json({ ok: true });
 }));
-app.get('/api/emails', (req, res) => res.json(Object.values(db.emails).sort((a, b) => b.date - a.date)));
-
+app.get('/api/emails', (req, res) => {
+  const { from, to } = req.query;
+  let list = Object.values(db.emails);
+  if (from) list = list.filter((e) => e.date >= new Date(from + 'T00:00:00').getTime());
+  if (to) list = list.filter((e) => e.date < new Date(dayAfter(to) + 'T00:00:00').getTime());
+  res.json(list.sort((a, b) => b.date - a.date));
+});
 app.post('/api/sync', W(async (req, res) => {
-  const errors = []; let added = 0;
-  for (const acc of db.accounts) {
-    try { const fresh = await fetchNew(acc); await analyze(fresh); fresh.forEach((e) => (db.emails[e.id] = e)); await saveEmails(fresh); added += fresh.length; }
-    catch (e) { errors.push(acc.email + ': ' + e.message); }
-  }
-  const redo = Object.values(db.emails).filter((e) => !e.analyzed).slice(0, 16);
-  if (redo.length) await analyze(redo);
-  await saveEmails(redo);
-  res.json({ added, errors });
+  const { from, to } = req.body || {};
+  const valid = (d) => !d || /^\d{4}-\d{2}-\d{2}$/.test(d);
+  if (!valid(from) || !valid(to)) return res.status(400).json({ error: 'Dates must be YYYY-MM-DD' });
+  res.json(await syncAll({ from, to }));
 }));
 
 app.patch('/api/emails/:id', W(async (req, res) => {
@@ -264,4 +362,4 @@ if (fs.existsSync(dist)) {
   app.get('*', (req, res) => res.sendFile(path.join(dist, 'index.html')));
 } else app.get('/', (req, res) => res.send('Frontend not built. Run "npm run build" in the project root, or use "npm run dev" inside /frontend.'));
 
-app.listen(PORT, () => console.log(`MailPilot running on http://localhost:${PORT}`));
+app.listen(PORT, () => console.log(`MailForU running on http://localhost:${PORT}`));
