@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 const api = async (url, opts = {}) => {
   const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
@@ -18,26 +18,41 @@ export default function App() {
   const [accounts, setAccounts] = useState([]);
   const [emails, setEmails] = useState([]);
   const [tab, setTab] = useState('inbox');
+  const [chatOpen, setChatOpen] = useState(false);
   const [q, setQ] = useState('');
   const [fCat, setFCat] = useState(null);
   const [fAcc, setFAcc] = useState(null);
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
   const [needsReply, setNeedsReply] = useState(false);
   const [byPri, setByPri] = useState(false);
   const [sel, setSel] = useState(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const accountsRef = useRef([]);
+  accountsRef.current = accounts;
 
   const load = async () => {
     const [a, e] = await Promise.all([api('/api/accounts'), api('/api/emails')]);
     setAccounts(a); setEmails(e);
   };
   useEffect(() => { load().catch((e) => setMsg(e.message)); }, []);
+  // While the tab stays open: refresh the list every 5 minutes (shows hourly
+  // server auto-sync results) and trigger a sync every hour.
+  useEffect(() => {
+    const refresh = setInterval(() => load().catch(() => {}), 5 * 60 * 1000);
+    const hourly = setInterval(() => {
+      if (accountsRef.current.length) api('/api/sync', { method: 'POST', body: {} }).then(load).catch(() => {});
+    }, 60 * 60 * 1000);
+    return () => { clearInterval(refresh); clearInterval(hourly); };
+  }, []);
   const colorOf = (acc) => COLORS[Math.max(0, accounts.indexOf(acc)) % COLORS.length];
 
   const sync = async () => {
-    setBusy(true); setMsg('Fetching and analysing your emails. This takes a few seconds.');
+    setBusy(true);
+    setMsg(from || to ? `Fetching emails ${from || '…'} to ${to || 'today'} and analysing them. This can take a little longer.` : 'Fetching and analysing your emails. This takes a few seconds.');
     try {
-      const r = await api('/api/sync', { method: 'POST' });
+      const r = await api('/api/sync', { method: 'POST', body: { from: from || undefined, to: to || undefined } });
       setMsg(`${r.added} new emails added.` + (r.errors.length ? ' Problem: ' + r.errors.join(' | ') : ''));
       await load();
     } catch (e) { setMsg(e.message); }
@@ -49,18 +64,21 @@ export default function App() {
     setSel((s) => (s && s.id === id ? u : s));
   };
   const removeAccount = async (a) => {
-    if (!confirm(`Disconnect ${a} and remove its emails from MailPilot?`)) return;
+    if (!confirm(`Disconnect ${a} and remove its emails from MailForU?`)) return;
     await api('/api/accounts/' + encodeURIComponent(a), { method: 'DELETE' }); load();
   };
 
   const list = useMemo(() => {
     const s = q.toLowerCase();
+    const fromMs = from ? new Date(from + 'T00:00:00').getTime() : null;
+    const toMs = to ? new Date(to + 'T23:59:59').getTime() : null;
     let l = emails.filter((e) =>
       (!fCat || e.a.category === fCat) && (!fAcc || e.account === fAcc) && (!needsReply || e.a.needs_reply) &&
+      (fromMs === null || e.date >= fromMs) && (toMs === null || e.date <= toMs) &&
       (!s || (e.subject + e.from + e.snippet + (e.a.company || '')).toLowerCase().includes(s)));
     if (byPri) l = [...l].sort((x, y) => PRI[x.a.priority] - PRI[y.a.priority] || y.date - x.date);
     return l;
-  }, [emails, q, fCat, fAcc, needsReply, byPri]);
+  }, [emails, q, fCat, fAcc, needsReply, byPri, from, to]);
 
   const digest = useMemo(() => ({
     due: emails.filter((e) => { const d = daysLeft(e.a.deadline); return d !== null && d >= 0 && d <= 7; }).length,
@@ -72,8 +90,8 @@ export default function App() {
   return (
     <div className="app">
       <header className="top">
-        <h1>MailPilot</h1>
-        <nav>{[['inbox', 'Inbox'], ['radar', 'Radar'], ['chat', 'Ask inbox']].map(([k, l]) => (
+        <h1>MailForU</h1>
+        <nav>{[['inbox', 'Inbox'], ['radar', 'Radar']].map(([k, l]) => (
           <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>))}</nav>
         <div className="accs">
           {accounts.map((a) => (
@@ -100,6 +118,10 @@ export default function App() {
             <button className={'chip' + (byPri ? ' on' : '')} onClick={() => setByPri(!byPri)}>Priority first</button>
             <button className={'chip' + (needsReply ? ' on' : '')} onClick={() => setNeedsReply(!needsReply)}>Needs reply</button>
             <span className="sep" />
+            <label className="datef">From <input type="date" value={from} max={to || undefined} onChange={(e) => setFrom(e.target.value)} /></label>
+            <label className="datef">To <input type="date" value={to} min={from || undefined} onChange={(e) => setTo(e.target.value)} /></label>
+            {(from || to) && <button className="chip" onClick={() => { setFrom(''); setTo(''); }}>Clear dates</button>}
+            <span className="sep" />
             {CATS.map((c) => (
               <button key={c} className={'chip' + (fCat === c ? ' on' : '')} onClick={() => setFCat(fCat === c ? null : c)}>{c} <small>{count(c)}</small></button>))}
             <span className="sep" />
@@ -107,6 +129,7 @@ export default function App() {
               <button key={a} className={'chip' + (fAcc === a ? ' on' : '')} style={{ '--c': colorOf(a) }} onClick={() => setFAcc(fAcc === a ? null : a)}>
                 <span className="dot" />{a.split('@')[0]}</button>))}
           </div>
+          {(from || to) && <p className="muted">Showing {list.length} emails from {from || 'the beginning'} to {to || 'today'}. Press Sync to fetch this date range from Gmail.</p>}
           <div className="list">
             {list.map((e) => (
               <article key={e.id} className={'card ' + e.a.priority} onClick={() => setSel(e)}>
@@ -123,12 +146,13 @@ export default function App() {
             {!list.length && <p className="muted">{emails.length ? 'No emails match these filters.' : 'No emails yet. Press Sync.'}</p>}
           </div>
         </main>
-      ) : tab === 'radar' ? (
-        <Radar emails={emails} onOpen={setSel} onStage={(id, stage) => patch(id, { stage })} colorOf={colorOf} />
       ) : (
-        <Chat />
+        <Radar emails={emails} onOpen={setSel} onStage={(id, stage) => patch(id, { stage })} colorOf={colorOf} />
       )}
       {sel && <Detail key={sel.id} e={sel} color={colorOf(sel.account)} onClose={() => setSel(null)} onPatch={patch} />}
+
+      <button className="askfab" onClick={() => setChatOpen(!chatOpen)}>{chatOpen ? 'Close' : 'Ask inbox'}</button>
+      <ChatPopup open={chatOpen} onClose={() => setChatOpen(false)} />
     </div>
   );
 }
@@ -168,10 +192,12 @@ function Radar({ emails, onOpen, onStage, colorOf }) {
   );
 }
 
-function Chat() {
+function ChatPopup({ open, onClose }) {
   const [log, setLog] = useState([{ r: 'ai', t: 'Ask anything about your emails. For example: "Which company has my OA this week?"' }]);
   const [t, setT] = useState('');
   const [wait, setWait] = useState(false);
+  const logRef = useRef(null);
+  useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [log, wait, open]);
   const ask = async (ev) => {
     ev.preventDefault();
     if (!t.trim() || wait) return;
@@ -182,10 +208,14 @@ function Chat() {
     setWait(false);
   };
   return (
-    <main className="chat">
-      <div className="log">{log.map((m, i) => <div key={i} className={'bub ' + m.r}>{m.t}</div>)}{wait && <div className="bub ai">Thinking…</div>}</div>
+    <aside className={'chatpop' + (open ? ' open' : '')} aria-hidden={!open}>
+      <div className="chathead">
+        <b>Ask inbox</b>
+        <button className="x" onClick={onClose}>Close</button>
+      </div>
+      <div className="log" ref={logRef}>{log.map((m, i) => <div key={i} className={'bub ' + m.r}>{m.t}</div>)}{wait && <div className="bub ai">Thinking…</div>}</div>
       <form onSubmit={ask}><input value={t} onChange={(e) => setT(e.target.value)} placeholder="Ask about deadlines, companies, fees…" /><button className="btn">Ask</button></form>
-    </main>
+    </aside>
   );
 }
 
