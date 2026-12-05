@@ -1,4 +1,4 @@
-# MailPilot
+# MailForU
 
 Multi-Gmail inbox with AI categories, priority reasons, deadline/placement radar, replies in your own writing style, and chat over your inbox.
 Stack: React (Vite) + Express + Gemini. Data is stored in MongoDB Atlas, so it survives redeploys.
